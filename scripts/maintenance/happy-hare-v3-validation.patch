@@ -1,0 +1,214 @@
+diff --git a/components/mmu_server.py b/components/mmu_server.py
+index aff633b5..25ef0726 100644
+--- a/components/mmu_server.py
++++ b/components/mmu_server.py
+@@ -71,6 +71,7 @@ class MmuServer:
+             self.server.register_remote_method("spoolman_refresh", self.refresh_cache)
+             self.server.register_remote_method("spoolman_get_filaments", self.get_filaments) # "get" mode
+             self.server.register_remote_method("spoolman_push_gate_map", self.push_gate_map) # "push" mode
++            self.server.register_remote_method("spoolman_validate_ids", self.validate_spool_ids)
+             self.server.register_remote_method("spoolman_pull_gate_map", self.pull_gate_map) # "pull" mode
+             self.server.register_remote_method("spoolman_clear_spools_for_printer", self.clear_spools_for_printer)
+             self.server.register_remote_method("spoolman_set_spool_gate", self.set_spool_gate)
+@@ -455,6 +456,37 @@ class MmuServer:
+         async with self.cache_lock:
+             return await self._send_gate_map_update(gate_ids, silent=silent)
+
++    async def validate_spool_ids(self, token, spool_ids):
++        # A G-code handler is waiting. Never run G-code, wait for cache_lock
++        # (pushes can hold it while sending G-code), or trust the prior cache.
++        status = "offline"
++        try:
++            response = await asyncio.wait_for(self.http_client.get(
++                url=f"{self.spoolman.spoolman_url}/v1/spool",
++                enable_cache=False, connect_timeout=1., request_timeout=2.,
++            ), timeout=2.5)
++            if not response.has_error() and self.spoolman_has_extras:
++                # The default active list omits archived inventory.
++                rows = {row["id"]: row for row in response.json()}
++                for sid in spool_ids:
++                    row = rows.get(sid)
++                    if not row or row.get("archived") is not False:
++                        status = "missing"
++                        break
++                    extra = row["extra"]
++                    owner = json.loads(extra.get(MMU_NAME_FIELD, '""'))
++                    gate = json.loads(extra.get(MMU_GATE_FIELD, '-1'))
++                    if (owner not in ("", self.printer_hostname)
++                            or type(gate) is not int or gate < -1 or bool(owner) != (gate >= 0)):
++                        status = "ownership"
++                        break
++                else:
++                    status = "ok"
++        except Exception:
++            logging.exception("Failed to verify requested spool IDs")
++        await self.klippy_apis._send_klippy_request(
++            "mmu/spoolman_validation", {"token": token, "status": status})
++
+     async def push_gate_map(self, gate_ids=None, silent=False) -> bool:
+         '''
+         Store the gate map for the printer for a list of (gate, spool_id) tuples.
+diff --git a/extras/mmu/mmu.py b/extras/mmu/mmu.py
+index 201bb694..a5e22755 100644
+--- a/extras/mmu/mmu.py
++++ b/extras/mmu/mmu.py
+@@ -14,6 +14,7 @@
+ #
+ import gc, sys, ast, random, logging, time, contextlib, math, os.path, re, unicodedata, traceback
+ from statistics import stdev
++from secrets import token_hex
+
+ # Klipper imports
+ import chelper
+@@ -471,6 +472,10 @@ class Mmu:
+         self.preload_attempts = config.getint('preload_attempts', 1, minval=1, maxval=20) # How many times to try to grab the filament
+         self.encoder_move_validation = config.getint('encoder_move_validation', 1, minval=0, maxval=1) # Use encoder to check load/unload movement
+         self.spoolman_support = config.getchoice('spoolman_support', {o: o for o in self.SPOOLMAN_OPTIONS}, self.SPOOLMAN_OFF)
++        self._spool_check = None
++        if self.spoolman_support == self.SPOOLMAN_PUSH:
++            self.printer.lookup_object("webhooks").register_endpoint(
++                "mmu/spoolman_validation", self._spoolman_validation_reply)
+         self.t_macro_color = config.getchoice('t_macro_color', {o: o for o in self.T_MACRO_COLOR_OPTIONS}, self.T_MACRO_COLOR_SLICER)
+         self.default_endless_spool_enabled = config.getint('endless_spool_enabled', 0, minval=0, maxval=1)
+         self.endless_spool_on_load = config.getint('endless_spool_on_load', 0, minval=0, maxval=1)
+@@ -2994,8 +2999,64 @@ class Mmu:
+         self.pending_spool_id = -1
+         return self.reactor.NEVER
+
++    def _spoolman_validation_reply(self, request):
++        token = request.get_str("token")
++        status = request.get_str("status")
++        pending = self._spool_check
++        if pending and token == pending[0] and not pending[1].test():
++            pending[1].complete(status)
++
++    def _verify_spool_ids(self, spool_ids):
++        # A reactor completion yields to timers and webhooks. The matching
++        # reply is typed data, never executable G-code or a cached verdict.
++        if self.spoolman_support != self.SPOOLMAN_PUSH:
++            return
++        positive = [sid for sid in spool_ids if sid != -1]
++        if not positive:
++            return
++        if any(type(sid) is not int or sid <= 0 for sid in positive):
++            raise ValueError("Use positive spool IDs or -1 to clear")
++        if len(set(positive)) != len(positive):
++            raise ValueError("A spool cannot be assigned to multiple gates")
++        if self._spool_check:
++            raise ValueError("Another spool assignment is being checked")
++        before = tuple(self.gate_spool_id)
++        token = token_hex(16)
++        completion = self.reactor.completion()
++        self._spool_check = (token, completion)
++        try:
++            self.printer.lookup_object("webhooks").call_remote_method(
++                "spoolman_validate_ids", token=token, spool_ids=positive)
++            status = completion.wait(self.reactor.monotonic() + 3.)
++        except Exception as error:
++            raise ValueError("Spoolman validation unavailable") from error
++        finally:
++            self._spool_check = None
++        if status == "missing":
++            raise ValueError("Spool missing or archived in Spoolman")
++        if status == "ownership":
++            raise ValueError("Spool belongs to another printer or has inconsistent gate data")
++        if status != "ok":
++            raise ValueError("Unable to verify spools with Spoolman")
++        if (not self.is_enabled or self.spoolman_support != self.SPOOLMAN_PUSH
++                or tuple(self.gate_spool_id) != before):
++            raise ValueError("MMU changed during spool validation. Refresh and retry")
++
+     def _check_pending_spool_id(self, gate):
+         if self.pending_spool_id > 0 and self.spoolman_support != self.SPOOLMAN_PULL:
++            # NEXT_SPOOLID can sit pending before a sensor fires. Check again
++            # at consumption. Failure must not interrupt loading or parking.
++            pending = self.pending_spool_id
++            try:
++                self._verify_spool_ids([pending])
++            except ValueError as error:
++                self.log_always("Skipping pending spool %s: %s" % (pending, error))
++                if self.pending_spool_id == pending:
++                    self.pending_spool_id = -1
++                    self.reactor.update_timer(self.pending_spool_id_timer, self.reactor.NEVER)
++                return
++            if self.pending_spool_id != pending:
++                return
+             self.log_info("Spool ID: %s automatically assigned to gate %d" % (self.pending_spool_id, gate))
+             mod_gate_ids = self.assign_spool_id(gate, self.pending_spool_id)
+
+@@ -6739,6 +6800,15 @@ class Mmu:
+         spoolinfo = gcmd.get_int('SPOOLINFO', None, minval=-1) # -1 or 0 is active spool
+         run = False
+
++        # In push mode only the local map owns assignments. The remote-only
++        # setter can unset a prior spool before the new ID is checked.
++        if (self.spoolman_support == self.SPOOLMAN_PUSH and spoolinfo is None
++                and spool_id is not None and gate is not None):
++            if clear or refresh or sync or fix or gate < 0 or self.gate_spool_id[gate] != spool_id:
++                raise gcmd.error("Assign the spool on the printer with MMU_GATE_MAP first")
++            self._spoolman_push_gate_map([(gate, spool_id)], quiet=quiet)
++            return
++
+         if refresh:
+             # Rebuild cache in moonraker and sync local and remote
+             self._spoolman_refresh(fix, quiet=quiet)
+@@ -8589,6 +8659,45 @@ class Mmu:
+         except MmuError as ee:
+             self.handle_mmu_error(str(ee))
+
++    def _check_gate_edits(self, gcmd, gate_map, gates, gate, next_id, reset, replace, feedback):
++        # Check the whole edit before touching the map, metadata or pending ID.
++        if not isinstance(gate_map, dict) or replace:
++            raise ValueError("Invalid map for push mode")
++        sid = gcmd.get_int("SPOOLID", None, minval=-1)
++        if sum((reset, bool(gate_map), gates != "!", gate >= 0, next_id is not None)) > 1:
++            raise ValueError("Use one gate edit mode at a time")
++        if feedback and not gate_map:
++            raise ValueError("Spoolman feedback must be a map")
++        if sid is not None and gates == "!" and gate < 0:
++            raise ValueError("SPOOLID requires GATE or GATES")
++        if reset:
++            self._verify_spool_ids(self.default_gate_spool_id)
++        elif next_id is not None:
++            self._verify_spool_ids([next_id])
++        elif gate_map:
++            ids = []
++            for index, record in gate_map.items():
++                if type(index) is not int or not 0 <= index < self.num_gates or not isinstance(record, dict):
++                    raise ValueError("Invalid gate or filament record")
++                raw = record.get("spool_id")
++                if isinstance(raw, str) and re.fullmatch(r"-1|[1-9][0-9]*", raw):
++                    raw = int(raw)
++                if type(raw) is not int or (raw != -1 and raw <= 0):
++                    raise ValueError("Each map record requires a positive spool ID or -1")
++                # Metadata is never an assignment in push mode. This also
++                # rejects stale feedback arriving after a newer local edit.
++                if feedback and raw != self.gate_spool_id[index]:
++                    raise ValueError("Spoolman feedback does not match the current gate")
++                ids.append(raw)
++            if not feedback:
++                self._verify_spool_ids(ids)
++        elif gates != "!" or gate >= 0:
++            indexes = [int(g) for g in gates.split(",")] if gates != "!" else [gate]
++            if len(indexes) != len(set(indexes)) or any(not 0 <= i < self.num_gates for i in indexes):
++                raise ValueError("Invalid or duplicate gate")
++            if sid is not None:
++                self._verify_spool_ids([sid] * len(indexes))
++
+     cmd_MMU_GATE_MAP_help = "Display or define the type and color of filaments on each gate"
+     def cmd_MMU_GATE_MAP(self, gcmd):
+         self.log_to_file(gcmd.get_commandline())
+@@ -8611,6 +8720,13 @@ class Mmu:
+             self.log_debug("Exception whilst parsing gate map in MMU_GATE_MAP: %s" % str(e))
+             return
+
++        if self.spoolman_support == self.SPOOLMAN_PUSH:
++            try:
++                self._check_gate_edits(gcmd, gate_map, gates, gate, next_spool_id,
++                                       reset, replace, from_spoolman)
++            except ValueError as error:
++                raise gcmd.error("MMU_GATE_MAP: %s" % error)
++
+         if reset:
+             self._reset_gate_map()
+         else:
