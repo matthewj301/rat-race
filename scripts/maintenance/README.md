@@ -1,16 +1,20 @@
 # Rat Race add-on maintenance
 
-These patches are source artifacts. Kalico does not include them as macros.
-Keep both checkouts out of Moonraker bulk updates until equivalent behavior
-passes the tests below. A stock update can silently remove these checks.
+The [Doomcube fleet registry](https://github.com/matthewj301/doomcube/tree/25cfcc366cff58ec771cd36b4c102cf1ea79852b/scripts/fleet/patches)
+owns the source patches and tests. Follow the current registry on main for
+future maintenance. This deployment uses the manifest at `25cfcc3`, targets
+`vcore3-hh` and `vcore3-screen`. The original local source snapshot is
+preserved at Rat Race `55b721e`. Do not fork a second active patch stack.
+Keep both add-ons excluded from bulk updates until the checks pass on a
+reviewed upstream commit and the behavior is validated.
 
-## Reproduce in clean checkouts
+Happy Hare runs at `8a8ec981`, including the fleet lane cleanup after the
+gate validation patch. KlipperScreen runs at `ffe49d1a`. From the master
+checkout, run the following against the private patch cache.
 
-For Happy Hare v3 start at upstream `d5cce9f9`. Apply the fleet master
-(Doomcube `29f2d10`, `scripts/fleet/spoolman`) patches `happy-hare-v3.patch`
-and `happy-hare-v3-gates.patch` in that order. This is the local `70d73c60`
-baseline. Then apply `happy-hare-v3-validation.patch` here to reproduce
-`84c0f666`. Use `git apply --check` before each `git apply`.
+```sh
+python3 -B scripts/fleet/patches/check.py --cache "$CACHE" --test --target vcore3-hh --target vcore3-screen
+```
 
 In push mode, the gate handler checks positive IDs against current Spoolman
 inventory through the paired Moonraker component before saving an edit.
@@ -20,18 +24,9 @@ offline. Pending IDs are checked again on consumption. The bridge also
 checks the later write independently. The two checks do not lock inventory
 across machines. If a write conflicts, inspect both maps before retrying.
 
-For KlipperScreen Happy Hare Edition apply `power.patch` to `1ad01a13` to
-reproduce `ffe49d1a`. Power device discovery runs on each transition. A
-transition with no matching devices sends no power request.
-
-Run these checks with paths to the target source trees. They operate on
-fixtures and do not require a printer or live inventory.
-
-```sh
-python3 -B verify_gate_edits.py "$HH/extras/mmu/mmu.py" "$KALICO/klippy/gcode.py"
-python3 -B verify_spool_guards.py "$HH" "$KALICO/klippy/gcode.py"
-python3 -B verify_power.py "$SCREEN"
-```
+KlipperScreen resolves the configured devices each time and skips empty
+power requests. The monitor verifies its active link, revision, file digest
+and updater exclusion.
 
 ## Activation and rollback
 
@@ -44,6 +39,6 @@ Verify service logs, active commands, assignments, temperatures, saved state
 and MMU mode against the backup. Leave the persisted variables in place.
 
 To roll back, switch the add-on checkouts to their recorded earlier refs
-(`70d73c60` and `1ad01a13` for this deployment) and repeat the reload and
+(`70d73c60` and `1ad01a13` for the pre-validation baseline) and repeat the reload and
 verification sequence. Restore the screen updater through a reviewed config
 commit only after returning to a supported upstream screen branch.
